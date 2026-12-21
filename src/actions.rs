@@ -45,6 +45,15 @@ pub enum Action {
         path: String,
         label: String,
     },
+    /// Remove files and folders found on the Disk space page, each checked
+    /// again first (see `storage::remove`).
+    RemoveItems {
+        label: String,
+        mode: crate::storage::remove::Mode,
+        items: Vec<crate::storage::remove::Spec>,
+        #[serde(default)]
+        admin: bool,
+    },
 }
 
 impl Action {
@@ -65,6 +74,15 @@ impl Action {
             ),
             Action::CleanJunk { label, .. } => format!("Clean {label}"),
             Action::DeleteDevFolder { label, .. } => format!("Delete {label}"),
+            Action::RemoveItems { label, mode, items, .. } => {
+                let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+                let to = match mode {
+                    crate::storage::remove::Mode::RecycleBin => "to the Recycle Bin",
+                    crate::storage::remove::Mode::Quarantine => "to the quarantine folder",
+                    crate::storage::remove::Mode::Permanent => "for good",
+                };
+                format!("{label}: {} item{} ({}) {to}", items.len(), if items.len() == 1 { "" } else { "s" }, fmt_bytes(bytes))
+            }
         }
     }
 
@@ -75,16 +93,23 @@ impl Action {
             Action::SetStartupEnabled { location, .. } => !location.is_user(),
             Action::CleanJunk { id, .. } => junk::category(id).is_some_and(|c| c.admin),
             Action::DeleteDevFolder { .. } => false,
+            Action::RemoveItems { admin, .. } => *admin,
         }
     }
 
     pub fn undoable(&self) -> bool {
-        !matches!(self, Action::KillProcesses { .. } | Action::CleanJunk { .. } | Action::DeleteDevFolder { .. })
+        match self {
+            Action::RemoveItems { mode, .. } => *mode == crate::storage::remove::Mode::Quarantine,
+            _ => !matches!(self, Action::KillProcesses { .. } | Action::CleanJunk { .. } | Action::DeleteDevFolder { .. }),
+        }
     }
 
     /// Deletes files for good (needs a warning before it runs).
     pub fn deletes_files(&self) -> bool {
-        matches!(self, Action::CleanJunk { .. } | Action::DeleteDevFolder { .. })
+        match self {
+            Action::RemoveItems { mode, .. } => *mode == crate::storage::remove::Mode::Permanent,
+            _ => matches!(self, Action::CleanJunk { .. } | Action::DeleteDevFolder { .. }),
+        }
     }
 }
 
@@ -95,6 +120,8 @@ pub enum Previous {
     Nothing,
     ServiceStart { start: u32 },
     StartupApproved { bytes: Option<Vec<u8>> },
+    /// Items moved to the quarantine folder: (from, to).
+    Quarantined { moves: Vec<(String, String)> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +284,12 @@ fn apply_action(a: &Action, self_pid: u32) -> Outcome {
             }
             Err(e) => Outcome { ok: false, message: e, previous: Previous::Nothing, access_denied: false, freed_bytes: 0 },
         },
+        Action::RemoveItems { mode, items, .. } => {
+            let rep = crate::storage::remove::run(items, *mode, &crate::storage::safety::Protected::current());
+            let previous = if rep.moves.is_empty() { Previous::Nothing } else { Previous::Quarantined { moves: rep.moves.clone() } };
+            // Some items going while others are left alone still counts as done.
+            Outcome { ok: rep.removed > 0 || items.is_empty(), message: rep.text(*mode), previous, access_denied: false, freed_bytes: rep.freed }
+        }
     }
 }
 
@@ -313,6 +346,14 @@ fn undo_entry(e: &JournalEntry) -> Outcome {
                 Ok(()) => Outcome::ok("startup setting restored".into(), Previous::Nothing),
                 Err(c) => Outcome::fail(c, "Restoring startup setting"),
             }
+        }
+        (Action::RemoveItems { .. }, Previous::Quarantined { moves }) => {
+            let (n, problems) = crate::storage::remove::restore(moves);
+            let mut msg = format!("put {n} item{} back", if n == 1 { "" } else { "s" });
+            if !problems.is_empty() {
+                msg.push_str(&format!("; {} couldn't go back ({})", problems.len(), problems[0]));
+            }
+            Outcome { ok: n > 0, ..Outcome::ok(msg, Previous::Nothing) }
         }
         _ => Outcome {
             ok: false,

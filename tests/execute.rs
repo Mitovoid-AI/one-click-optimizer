@@ -104,3 +104,47 @@ fn admin_changes_are_deferred_when_not_elevated() {
     assert_eq!(left, ops, "both need admin and must be handed to the elevated helper untouched");
     assert!(Journal::load(&journal).entries.is_empty());
 }
+
+#[test]
+fn removed_items_go_to_quarantine_and_undo_brings_them_back() {
+    use optimizer::storage::remove::{Mode, Spec};
+    use optimizer::storage::{fsx, Verify};
+    // Throwaway files under target\tmp; the quarantine folder is redirected there too.
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("oco-it-quarantine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let files = base.join("files");
+    let q = base.join("q");
+    std::fs::create_dir_all(files.join("old project")).unwrap();
+    std::fs::create_dir_all(&q).unwrap();
+    std::env::set_var("OCO_QUARANTINE_DIR", &q);
+    let setup = files.join("old-setup.exe");
+    std::fs::write(&setup, vec![7u8; 4096]).unwrap();
+    std::fs::write(files.join(r"old project\data.bin"), b"hello").unwrap();
+    let keep = files.join("keep.txt");
+    std::fs::write(&keep, b"stays").unwrap();
+
+    let (size, mtime, _) = fsx::stat(&setup).unwrap();
+    let items = vec![
+        Spec { path: setup.display().to_string(), is_dir: false, bytes: size, modified: mtime, verify: Verify::Unchanged },
+        Spec { path: files.join("old project").display().to_string(), is_dir: true, bytes: 5, modified: 0, verify: Verify::Exists },
+        // Changed since the scan (wrong size): must be left alone.
+        Spec { path: keep.display().to_string(), is_dir: false, bytes: 999, modified: 0, verify: Verify::Unchanged },
+    ];
+    let journal = base.join("journal.json");
+    let action = Action::RemoveItems { label: "Downloads".into(), mode: Mode::Quarantine, items, admin: false };
+    assert!(execute(&journal, vec![Op::Apply { action }], false).is_empty(), "user files never need admin");
+
+    assert!(!setup.exists() && !files.join("old project").exists(), "both moved out");
+    assert!(keep.exists(), "the changed file stays");
+    let j = Journal::load(&journal);
+    assert!(j.entries[0].ok, "{}", j.entries[0].message);
+    let Previous::Quarantined { moves } = &j.entries[0].previous else { panic!("{:?}", j.entries[0].previous) };
+    assert_eq!(moves.len(), 2);
+    assert!(moves.iter().all(|(_, to)| std::path::Path::new(to).starts_with(&q)), "{moves:?}");
+
+    execute(&journal, vec![Op::Undo { id: 1 }], false);
+    assert_eq!(std::fs::read(&setup).unwrap(), vec![7u8; 4096], "undo put the file back");
+    assert_eq!(std::fs::read(files.join(r"old project\data.bin")).unwrap(), b"hello");
+    assert!(Journal::load(&journal).entries[0].undone);
+    let _ = std::fs::remove_dir_all(&base);
+}

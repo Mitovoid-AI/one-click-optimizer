@@ -147,7 +147,7 @@ pub fn plan_lines(r: &ScanResult, ops: &[Op]) -> Vec<String> {
                 junk_n += 1;
                 junk_bytes += r.junk.iter().find(|j| &j.id == id).map_or(0, |j| j.bytes);
             }
-            Action::DeleteDevFolder { .. } => junk_n += 1,
+            Action::DeleteDevFolder { .. } | Action::RemoveItems { .. } => junk_n += 1,
             Action::SetStartupEnabled { .. } => startup += 1,
             Action::SetServiceStart { .. } => services += 1,
         }
@@ -297,7 +297,7 @@ fn count(sum: &mut RunSummary, action: &Action, ok: bool, freed: u64) {
     sum.applied += 1;
     match action {
         Action::KillProcesses { .. } => sum.closed += 1,
-        Action::CleanJunk { .. } | Action::DeleteDevFolder { .. } => sum.junk_freed += freed,
+        Action::CleanJunk { .. } | Action::DeleteDevFolder { .. } | Action::RemoveItems { .. } => sum.junk_freed += freed,
         Action::SetStartupEnabled { enabled: false, .. } => sum.startup_off += 1,
         Action::SetStartupEnabled { .. } => {}
         Action::SetServiceStart { .. } => sum.services += 1,

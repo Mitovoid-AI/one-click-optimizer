@@ -20,6 +20,12 @@ pub struct Settings {
     /// Keys come from `optimize::keep_key`.
     #[serde(default)]
     pub keep_running: Vec<String>,
+    /// Folders the Disk space pages never offer or search (full paths).
+    #[serde(default)]
+    pub protected_folders: Vec<String>,
+    /// Where the Disk space pages send what you remove.
+    #[serde(default)]
+    pub storage_mode: crate::storage::remove::Mode,
 }
 
 fn path() -> PathBuf {

@@ -49,9 +49,9 @@ Value is the value to paying US users; Ease is how easy it is to build. Both are
 | 6 | Drive health + Windows Update / driver status | 3 | 5 | Free |
 | 7 | Battery health | 3 | 5 | Free |
 | 8 | "Why is my PC slow right now?" | 4 | 2 | Pro |
-| 9 | Large / old files, duplicates | 3 | 2 | Free list, Pro duplicates |
+| 9 | Large / old files, duplicates (**built**) | 3 | 2 | Free list, Pro clean |
 | 10 | Windows 11 AI / ads off presets, "what grew?" disk alert | 3 | 3 | Pro |
-| 11 | Unused apps + leftover sweep | 3 | 2 | Pro |
+| 11 | Unused apps + leftover sweep (leftover sweep **built**; unused apps next) | 3 | 2 | Pro |
 | 12 | Privacy cleanup | 2 | 3 | Free |
 | 13 | RAM / SSD upgrade advisor with affiliate links | 1 | 4 | Free |
 
@@ -247,7 +247,9 @@ Built: efficiency mode for busy background programs, Best performance power mode
 
 **Why it matters:** it answers exactly what people ask on Microsoft Q&A, and it avoids the "Boost" placebo.
 
-## 9. Large / old files and duplicates
+## 9. Large / old files and duplicates (built in v0.6)
+
+Built as the Disk space page (Map, Duplicates and Downloads tabs). Not built: the MFT scan (needs admin) and the "what grew?" snapshots.
 
 **How to build:**
 - **Fast walk:** use `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH` over the user's folders. No admin needed.
@@ -279,7 +281,9 @@ Built: efficiency mode for busy background programs, Best performance power mode
 
 **Effort:** M. **Tier:** Pro.
 
-## 11. Unused apps + leftovers
+## 11. Unused apps + leftovers (leftover sweep built in v0.6)
+
+Built: the Leftovers tab (model caches, orphaned conda environments, editor extensions, driver installer folders, Windows reset leftovers, broken `.git` folders). Not built: the unused-apps inventory and the before/after uninstall diff.
 
 **How to build:**
 - **Inventory:** read the Uninstall keys (HKLM, HKCU, WOW6432Node) plus Store packages.

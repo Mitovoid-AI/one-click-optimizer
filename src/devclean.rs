@@ -40,6 +40,7 @@ pub enum Kind {
     GradleBuild,
     GradleProject,
     PythonVenv,
+    CondaEnv,
     DotnetBuild,
     WebCache,
     PackageCache,
@@ -54,6 +55,7 @@ impl Kind {
             Kind::GradleBuild => "Gradle / Android build output. The next build makes it again.",
             Kind::GradleProject => "Gradle's per-project cache. The next build makes it again.",
             Kind::PythonVenv => "Python virtual environment. Re-create it and pip install the requirements again.",
+            Kind::CondaEnv => "Conda environment inside the project. Re-create it from its environment.yml.",
             Kind::DotnetBuild => ".NET build output. dotnet build makes it again.",
             Kind::WebCache => "Web framework build cache (Next.js, Nuxt, Angular...). The next dev run makes it again.",
             Kind::PackageCache => "Downloaded packages kept for every project. They download again when a build needs them.",
@@ -73,18 +75,89 @@ pub struct DevItem {
     pub files: u64,
     /// Days since the project itself was last changed (None for caches).
     pub idle_days: Option<u64>,
+    /// A Python or conda environment with no requirements file next to it:
+    /// it can't be rebuilt automatically, so its package list is saved to
+    /// `requirements-frozen.txt` before it is deleted, and it isn't ticked.
+    pub no_recipe: bool,
 }
 
 impl DevItem {
     /// Ticked by default: build folders of projects nobody touched for a month.
     pub fn default_on(&self) -> bool {
-        self.kind != Kind::PackageCache && self.idle_days.is_some_and(|d| d >= STALE_DAYS) && self.bytes > 0
+        self.kind != Kind::PackageCache && !self.no_recipe && self.idle_days.is_some_and(|d| d >= STALE_DAYS) && self.bytes > 0
     }
+}
+
+/// Files that say how to rebuild a Python environment.
+const RECIPES: &[&str] = &["requirements.txt", "requirements-dev.txt", "requirements-frozen.txt", "pyproject.toml", "pipfile", "pipfile.lock", "setup.py", "setup.cfg", "environment.yml", "environment.yaml", "poetry.lock", "uv.lock", "conda-lock.yml"];
+
+/// No requirements file next to an environment folder?
+pub fn lacks_recipe(env_dir: &Path) -> bool {
+    let Some(project) = env_dir.parent() else { return false };
+    let Ok(rd) = std::fs::read_dir(project) else { return false };
+    !rd.flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+        RECIPES.contains(&n.as_str()) || (n.starts_with("requirements") && n.ends_with(".txt"))
+    })
+}
+
+/// "name==version" for every package installed in a Python or conda
+/// environment, read from its `*.dist-info` and `conda-meta` folders (no
+/// Python needed, so it works even when the base Python is gone).
+pub fn package_list(env_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for sp in [env_dir.join(r"Lib\site-packages"), env_dir.join(r"lib\site-packages")] {
+        let Ok(rd) = std::fs::read_dir(&sp) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if let Some(stem) = n.strip_suffix(".dist-info") {
+                if let Some((name, ver)) = stem.rsplit_once('-') {
+                    out.push(format!("{name}=={ver}"));
+                }
+            }
+        }
+        break;
+    }
+    if let Ok(rd) = std::fs::read_dir(env_dir.join("conda-meta")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            // name-version-build.json
+            if let Some(stem) = n.strip_suffix(".json") {
+                let mut parts = stem.rsplitn(3, '-');
+                let (_build, ver, name) = (parts.next(), parts.next(), parts.next());
+                if let (Some(v), Some(name)) = (ver, name) {
+                    out.push(format!("# conda: {name}={v}"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Writes `package_list` next to the environment before it goes. Returns the file.
+fn save_package_list(env_dir: &Path) -> Result<PathBuf, String> {
+    let project = env_dir.parent().ok_or("no project folder")?;
+    let mut file = project.join("requirements-frozen.txt");
+    let mut n = 2;
+    while file.exists() {
+        file = project.join(format!("requirements-frozen-{n}.txt"));
+        n += 1;
+    }
+    let name = env_dir.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+    let mut text = format!("# Packages that were installed in {name} (saved by OneClick Optimizer before deleting it).\n# Re-create with: python -m venv {name} && {name}\\Scripts\\pip install -r {}\n", file.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string()));
+    for line in package_list(env_dir) {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    std::fs::write(&file, text).map_err(|e| format!("couldn't save its package list ({e}), so it was left alone"))?;
+    Ok(file)
 }
 
 /// Which developer folder `name` is, given the file names next to it
 /// (lower-case) and whether the folder holds a `pyvenv.cfg`.
-pub fn classify(name: &str, siblings: &[String], has_pyvenv: impl Fn() -> bool) -> Option<Kind> {
+pub fn classify(name: &str, siblings: &[String], has_inside: impl Fn(&str) -> bool) -> Option<Kind> {
     let has = |f: &str| siblings.iter().any(|s| s == f);
     let has_ext = |ext: &str| siblings.iter().any(|s| s.ends_with(ext));
     match name.to_ascii_lowercase().as_str() {
@@ -94,7 +167,8 @@ pub fn classify(name: &str, siblings: &[String], has_pyvenv: impl Fn() -> bool) 
         ".gradle" if has("build.gradle") || has("build.gradle.kts") || has("settings.gradle") || has("settings.gradle.kts") => Some(Kind::GradleProject),
         "bin" | "obj" if has_ext(".csproj") || has_ext(".fsproj") || has_ext(".vbproj") => Some(Kind::DotnetBuild),
         ".next" | ".nuxt" | ".svelte-kit" | ".parcel-cache" | ".turbo" | ".angular" if has("package.json") => Some(Kind::WebCache),
-        ".venv" | "venv" | "env" | ".env" if has_pyvenv() => Some(Kind::PythonVenv),
+        ".venv" | "venv" | "env" | ".env" if has_inside("pyvenv.cfg") => Some(Kind::PythonVenv),
+        ".conda" if has_inside("conda-meta") => Some(Kind::CondaEnv),
         _ => None,
     }
 }
@@ -169,9 +243,15 @@ pub fn cache_dirs() -> Vec<(PathBuf, &'static str)> {
         v.push((home.join(r".nuget\packages"), "NuGet packages"));
         v.push((home.join(r".cargo\registry"), "Cargo crates (downloaded)"));
         v.push((home.join(r".bun\install\cache"), "Bun package cache"));
+        v.push((home.join(r".gradle\wrapper\dists"), "Gradle versions (wrapper downloads)"));
     }
     if let Some(local) = env_path("LOCALAPPDATA") {
         v.push((local.join(r"pnpm\store"), "pnpm store"));
+        v.push((local.join(r"npm-cache\_npx"), "npx tools (download again on first run)"));
+    }
+    // pnpm keeps a store at the root of each drive that holds projects.
+    for d in crate::storage::fsx::fixed_drives() {
+        v.push((d.join(".pnpm-store"), "pnpm store on another drive"));
     }
     v.into_iter().filter(|(p, _)| p.is_dir()).collect()
 }
@@ -229,7 +309,7 @@ fn walk(dir: &Path, depth: usize, deadline: Instant, out: &mut Vec<Candidate>) {
         if is_reparse(&md) {
             continue;
         }
-        if let Some(kind) = classify(&name, &files, || path.join("pyvenv.cfg").is_file()) {
+        if let Some(kind) = classify(&name, &files, |f: &str| path.join(f).exists()) {
             out.push(Candidate { path, kind, project: project.clone() });
         } else if depth < MAX_DEPTH && searchable(&md) && !skip_dir(&name) && !forbidden(&path) {
             walk(&path, depth + 1, deadline, out);
@@ -267,7 +347,7 @@ fn idle_days(project: &Path, now: SystemTime) -> Option<u64> {
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-            !matches!(n.as_str(), "node_modules" | "target" | "build" | ".gradle" | "bin" | "obj" | ".next" | ".nuxt" | ".svelte-kit" | ".parcel-cache" | ".turbo" | ".angular" | ".venv" | "venv")
+            !matches!(n.as_str(), "node_modules" | "target" | "build" | ".gradle" | "bin" | "obj" | ".next" | ".nuxt" | ".svelte-kit" | ".parcel-cache" | ".turbo" | ".angular" | ".venv" | "venv" | ".conda")
         })
         .filter_map(|e| e.metadata().ok()?.modified().ok())
         .max()?;
@@ -317,7 +397,7 @@ pub fn scan_roots(roots: &[PathBuf], with_caches: bool) -> Vec<DevItem> {
         }
         let project = root.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
         for (name, md, path) in subdirs {
-            if let Some(kind) = classify(&name, &files, || path.join("pyvenv.cfg").is_file()) {
+            if let Some(kind) = classify(&name, &files, |f: &str| path.join(f).exists()) {
                 found.push(Candidate { path, kind, project: project.clone() });
             } else if searchable(&md) && !skip_dir(&name) && !forbidden(&path) && !(name.eq_ignore_ascii_case("users") && path.parent().is_some_and(|p| p.parent().is_none())) {
                 tops.push(path);
@@ -341,17 +421,18 @@ pub fn scan_roots(roots: &[PathBuf], with_caches: bool) -> Vec<DevItem> {
         .into_iter()
         .map(|c| DevItem {
             label: c.path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string()),
-            path: c.path,
             kind: c.kind,
             project: c.project,
             bytes: 0,
             files: 0,
             idle_days: None,
+            no_recipe: matches!(c.kind, Kind::PythonVenv | Kind::CondaEnv) && lacks_recipe(&c.path),
+            path: c.path,
         })
         .collect();
     if with_caches {
         for (path, label) in cache_dirs() {
-            items.push(DevItem { path, kind: Kind::PackageCache, label: label.to_string(), project: String::new(), bytes: 0, files: 0, idle_days: None });
+            items.push(DevItem { path, kind: Kind::PackageCache, label: label.to_string(), project: String::new(), bytes: 0, files: 0, idle_days: None, no_recipe: false });
         }
     }
     let now = SystemTime::now();
@@ -399,7 +480,7 @@ pub fn validate(path: &Path) -> Result<Kind, String> {
         .filter(|e| e.metadata().is_ok_and(|m| !m.is_dir()))
         .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
         .collect();
-    classify(&name, &siblings, || path.join("pyvenv.cfg").is_file()).ok_or_else(|| "its project file is missing, so it was left alone".to_string())
+    classify(&name, &siblings, |f: &str| path.join(f).exists()).ok_or_else(|| "its project file is missing, so it was left alone".to_string())
 }
 
 fn remove_tree(dir: &Path, rep: &mut CleanReport) {
@@ -440,7 +521,10 @@ fn remove_tree(dir: &Path, rep: &mut CleanReport) {
 
 /// Deletes one developer folder after checking it again.
 pub fn delete(path: &Path) -> Result<CleanReport, String> {
-    validate(path)?;
+    let kind = validate(path)?;
+    if matches!(kind, Kind::PythonVenv | Kind::CondaEnv) && lacks_recipe(path) {
+        save_package_list(path)?;
+    }
     let mut rep = CleanReport::default();
     remove_tree(path, &mut rep);
     let _ = std::fs::remove_dir(path);
@@ -458,17 +542,17 @@ mod tests {
 
     #[test]
     fn folders_need_their_project_file() {
-        assert_eq!(classify("node_modules", &names(&["package.json"]), || false), Some(Kind::NodeModules));
-        assert_eq!(classify("node_modules", &names(&["readme.md"]), || false), None);
-        assert_eq!(classify("target", &names(&["cargo.toml", "cargo.lock"]), || false), Some(Kind::RustTarget));
-        assert_eq!(classify("target", &names(&["pom.xml"]), || false), None, "Maven target dirs are not ours to judge");
-        assert_eq!(classify("build", &names(&["build.gradle.kts"]), || false), Some(Kind::GradleBuild));
-        assert_eq!(classify("build", &names(&["makefile"]), || false), None);
-        assert_eq!(classify("obj", &names(&["app.csproj"]), || false), Some(Kind::DotnetBuild));
-        assert_eq!(classify(".next", &names(&["package.json"]), || false), Some(Kind::WebCache));
-        assert_eq!(classify(".venv", &[], || true), Some(Kind::PythonVenv));
-        assert_eq!(classify("env", &[], || false), None, "a folder called env without pyvenv.cfg is left alone");
-        assert_eq!(classify("src", &names(&["package.json"]), || true), None);
+        assert_eq!(classify("node_modules", &names(&["package.json"]), |_| false), Some(Kind::NodeModules));
+        assert_eq!(classify("node_modules", &names(&["readme.md"]), |_| false), None);
+        assert_eq!(classify("target", &names(&["cargo.toml", "cargo.lock"]), |_| false), Some(Kind::RustTarget));
+        assert_eq!(classify("target", &names(&["pom.xml"]), |_| false), None, "Maven target dirs are not ours to judge");
+        assert_eq!(classify("build", &names(&["build.gradle.kts"]), |_| false), Some(Kind::GradleBuild));
+        assert_eq!(classify("build", &names(&["makefile"]), |_| false), None);
+        assert_eq!(classify("obj", &names(&["app.csproj"]), |_| false), Some(Kind::DotnetBuild));
+        assert_eq!(classify(".next", &names(&["package.json"]), |_| false), Some(Kind::WebCache));
+        assert_eq!(classify(".venv", &[], |_| true), Some(Kind::PythonVenv));
+        assert_eq!(classify("env", &[], |_| false), None, "a folder called env without pyvenv.cfg is left alone");
+        assert_eq!(classify("src", &names(&["package.json"]), |_| true), None);
     }
 
     fn file(p: &Path, bytes: usize) {
