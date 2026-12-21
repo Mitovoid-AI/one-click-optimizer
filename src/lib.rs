@@ -27,6 +27,7 @@ pub mod popup;
 pub mod report;
 pub mod settings;
 pub mod setup;
+pub mod storage;
 pub mod sys;
 pub mod ui;
 pub mod update;

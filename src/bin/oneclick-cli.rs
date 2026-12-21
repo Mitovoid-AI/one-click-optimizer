@@ -1,5 +1,5 @@
 use optimizer::model::ProcInfo;
-use optimizer::{actions::Journal, devclean, focus, optimize, report, sys, update, util};
+use optimizer::{actions::Journal, devclean, focus, optimize, report, storage, sys, update, util};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,15 @@ const HELP: &str = "OneClick Optimizer (command line)
 USAGE:
   oneclick-cli [scan] [--json]   Deep scan: health score, fixes, junk files, health checks (read-only)
   oneclick-cli dev [--json]      Developer junk: node_modules, build folders, package caches (read-only)
+  oneclick-cli storage [--json] [--drive Z]
+                                 Disk map: biggest folders and files, space by type (read-only)
+  oneclick-cli leftovers [--json]
+                                 Orphaned environments, old AI models, uninstalled editors'
+                                 extensions, Windows leftovers, stray .git folders (read-only)
+  oneclick-cli dupes [--json] [--root PATH]... [--min-mb N]
+                                 Duplicate files, verified by SHA-256 (read-only)
+  oneclick-cli downloads [--json] [--root PATH]...
+                                 Old installers, unzipped zips, repeat downloads, empty folders (read-only)
   oneclick-cli bench [--json]    Measures this PC (read-only scans) and how much Focus mode's
                                  efficiency mode helps a foreground task (uses ~30 s of CPU)
   oneclick-cli history           Changes OneClick Optimizer has made
@@ -35,7 +44,7 @@ fn main() {
             if json {
                 let v: Vec<_> = items
                     .iter()
-                    .map(|i| json!({ "path": i.path, "kind": format!("{:?}", i.kind), "project": i.project, "bytes": i.bytes, "files": i.files, "idle_days": i.idle_days }))
+                    .map(|i| json!({ "path": i.path, "kind": format!("{:?}", i.kind), "project": i.project, "bytes": i.bytes, "files": i.files, "idle_days": i.idle_days, "no_requirements_file": i.no_recipe }))
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v).expect("serializable"));
             } else {
@@ -46,6 +55,40 @@ fn main() {
                     println!("{:>9}  {:>9}  {}", util::fmt_bytes(i.bytes), days, i.path.display());
                 }
             }
+        }
+        "storage" => storage_cmd(&args, json),
+        "leftovers" => {
+            let items = storage::leftovers::scan(&storage::Progress::default());
+            print_items(&items, json, "Leftovers");
+        }
+        "dupes" => {
+            let env = storage::Env::current();
+            let mut roots = values(&args, "--root");
+            if roots.is_empty() {
+                roots = storage::dupes::default_roots(&env);
+            }
+            let min = values(&args, "--min-mb").first().and_then(|v| v.to_str()?.parse::<u64>().ok()).map_or(storage::dupes::MIN_SIZE, |mb| mb << 20);
+            let rep = storage::dupes::scan(&roots, min, &storage::Progress::default());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep).expect("serializable"));
+            } else {
+                println!("Duplicates: {} in extra copies ({} groups, {} files looked at, {} compared, {} ms)\n", util::fmt_bytes(rep.extra_bytes()), rep.groups.len(), rep.files_seen, rep.compared, rep.ms);
+                for g in &rep.groups {
+                    println!("{} x {}", g.copies.len(), util::fmt_bytes(g.size));
+                    for (i, c) in g.copies.iter().enumerate() {
+                        println!("  {} {}", if i == g.keep { "keep  " } else { "extra " }, c.path.display());
+                    }
+                }
+            }
+        }
+        "downloads" => {
+            let roots = values(&args, "--root");
+            let items = if roots.is_empty() {
+                storage::downloads::scan(&storage::Progress::default())
+            } else {
+                storage::downloads::scan_roots(&roots, util::unix_now(), &storage::Progress::default())
+            };
+            print_items(&items, json, "Downloads");
         }
         "bench" => bench(json),
         // Helper for `bench`: one busy background program.
@@ -74,6 +117,65 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Values after every `flag` (`--root A --root B`).
+fn values(args: &[String], flag: &str) -> Vec<std::path::PathBuf> {
+    args.windows(2).filter(|w| w[0] == flag).map(|w| std::path::PathBuf::from(&w[1])).collect()
+}
+
+fn print_items(items: &[storage::Item], json: bool, title: &str) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(items).expect("serializable"));
+        return;
+    }
+    let total: u64 = items.iter().filter(|i| !i.info_only).map(|i| i.bytes).sum();
+    let ticked: u64 = items.iter().filter(|i| i.ticked).map(|i| i.bytes).sum();
+    println!("{title}: {} in {} items ({} ticked by default)\n", util::fmt_bytes(total), items.len(), util::fmt_bytes(ticked));
+    let mut group = "";
+    for i in items {
+        if i.group != group {
+            group = &i.group;
+            println!("{group}");
+        }
+        println!("  [{}] {:>9}  {:<13} {}", if i.ticked { "x" } else { " " }, util::fmt_bytes(i.bytes), i.tier.label(), i.path.display());
+    }
+}
+
+fn storage_cmd(args: &[String], json: bool) {
+    let drives: Vec<std::path::PathBuf> = values(args, "--drive")
+        .into_iter()
+        .map(|d| {
+            let s = d.to_string_lossy().trim_end_matches(['\\', ':']).to_string();
+            if s.len() == 1 { std::path::PathBuf::from(format!("{}:\\", s.to_uppercase())) } else { d }
+        })
+        .collect();
+    let rep = storage::map::scan(&drives, &storage::Progress::default());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep).expect("serializable"));
+        return;
+    }
+    for d in &rep.drives {
+        println!("{}  {} used of {}, {} free  ({} files)", d.root.display(), util::fmt_bytes(d.total.saturating_sub(d.free)), util::fmt_bytes(d.total), util::fmt_bytes(d.free), d.files);
+        println!("  Biggest folders:");
+        for f in d.folders.iter().take(20) {
+            println!("    {:>9}  {}", util::fmt_bytes(f.bytes), f.path.display());
+        }
+        println!("  Biggest files:");
+        for f in d.biggest.iter().take(20) {
+            println!("    {:>9}  {}", util::fmt_bytes(f.bytes), f.path.display());
+        }
+        println!("  By type:");
+        for t in &d.types {
+            println!("    {:>9}  {} ({} files)", util::fmt_bytes(t.bytes), t.kind.label(), t.files);
+        }
+        println!("  Not changed for 12 months: {}; for 6 months: {}", util::fmt_bytes(d.untouched_12m), util::fmt_bytes(d.untouched_6m));
+        if d.unreadable > 0 {
+            println!("  {} folders couldn't be read (Windows-only or another user's).", d.unreadable);
+        }
+        println!();
+    }
+    println!("Took {:.1} s.", rep.ms as f64 / 1000.0);
 }
 
 /// "Vite dev server (my-shop)" -> "Vite dev server": project names stay private.

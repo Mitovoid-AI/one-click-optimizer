@@ -183,6 +183,24 @@ impl Gfx {
         GdipDeletePath(path);
     }
 
+    /// Rounded rectangle in see-through colours (`0xAARRGGBB`): soft
+    /// shadows and borders that pick up the colour behind them.
+    pub unsafe fn fill_round_argb(&self, rc: &RECT, r: f32, fill: u32, border: Option<u32>) {
+        let (x, y, w, h) = Self::dims(rc);
+        let path = Self::round_path(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r);
+        let mut b = null_mut();
+        GdipCreateSolidFill(fill, &mut b);
+        GdipFillPath(self.0, b, path);
+        GdipDeleteBrush(b);
+        if let Some(bc) = border {
+            let mut pen = null_mut();
+            GdipCreatePen1(bc, 1.0, 2, &mut pen);
+            GdipDrawPath(self.0, pen, path);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(path);
+    }
+
     /// Rounded rectangle with a diagonal gradient from `c1` to `c2`.
     pub unsafe fn fill_round_gradient(&self, rc: &RECT, r: f32, c1: Rgb, c2: Rgb) {
         let (x, y, w, h) = Self::dims(rc);

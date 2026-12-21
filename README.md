@@ -15,7 +15,7 @@ Written in Rust with raw Win32 / GDI+: no browser engine and no UI framework.
 
 ## Download
 
-Get **`OneClickOptimizer-Setup.exe`** from the [latest release](https://github.com/Mitovoid-AI/one-click-optimizer/releases/latest). It's about 1.2 MB. The website is at https://mitovoid-ai.github.io/one-click-optimizer/.
+Get **`OneClickOptimizer-Setup.exe`** from the [latest release](https://github.com/Mitovoid-AI/one-click-optimizer/releases/latest). It's about 1.7 MB. The website is at https://mitovoid-ai.github.io/one-click-optimizer/.
 
 | File | What it is |
 |---|---|
@@ -79,6 +79,13 @@ The sidebar holds the detail pages:
   - A folder only counts when its project file sits next to it: `node_modules` needs a `package.json`, `target` needs a `Cargo.toml`, and so on. The project file is checked again right before deleting.
   - Links are never followed, so pnpm's linked packages stay safe.
   - Projects nobody changed for 30+ days are ticked. Package caches are never ticked for you.
+- **Disk space**: where your space goes and what can go, in four tabs. Seeing everything is free; cleaning is Pro.
+  - **Map** (read-only): every fixed drive, three folder levels deep, with the biggest files, space by file type and how much hasn't changed for 6 or 12 months. **Show in Explorer** opens the selected row. A 1-million-file C: takes about 20–50 seconds.
+  - **Leftovers**: AI model downloads (Hugging Face, Whisper, PyTorch hub), conda environments left behind after conda was uninstalled, extensions of editors that are no longer installed (VS Code, Cursor, Windsurf, VSCodium), old driver installer folders (`C:\DRIVERS`, `C:\SWSetup`, `C:\AMD`...), a finished Windows reset (`$SysReset`), empty or broken `.git` folders, and quarantine batches. `Windows.old` is shown, with a pointer to Windows' own clean-up.
+  - **Duplicates**: files of 1 MB or more with the same SHA-256, in your user folder and every other fixed drive. One copy always stays, picked by where it lives (not Downloads, not a "(1)" copy). Copies inside code, data, test and editing-project folders are listed but never ticked; code projects and installed programs aren't searched.
+  - **Downloads**: older installers of the same app (the newest stays), zips you already unzipped (checked file by file), files downloaded twice (checked byte for byte), disk images and empty folders.
+  - **Where removed items go** (the link under the list): the Recycle Bin (default), a quarantine folder on the same drive (instant, undo from History for 30 days, then deleted for good), or deleted for good. If the items are bigger than a drive's Recycle Bin, they go to the quarantine folder instead and the confirm box says so. Windows leftovers that need admin are always deleted for good.
+  - **Export list** saves the shown list as a CSV in `Documents\OneClick Optimizer`.
 - **Apps using memory**: close any app.
 - **Start with Windows**: switch apps on or off at sign-in.
 - **Background services**: set services to start only when needed.
@@ -139,6 +146,8 @@ Pro is sold through Polar (`POLAR` in `src/license.rs`). If the IDs are left emp
 | Scan, health score, every detail page, fixes one by one, undo | Yes | Yes |
 | One-click Optimise (window and tray) | 3 times | Unlimited |
 | Developer junk | See it | Clean it |
+| Disk space: map and every list | Yes | Yes |
+| Disk space: clean Leftovers, Duplicates and Downloads | | Yes |
 | Autopilot (scheduled clean-ups) | | Yes |
 | Focus mode | | Yes |
 
@@ -156,6 +165,10 @@ See [SELLING.md](SELLING.md) for setting up the store and launching.
 oneclick-cli scan            # deep-scan report (read-only)
 oneclick-cli scan --json     # same, machine-readable
 oneclick-cli dev             # developer junk on this PC (read-only)
+oneclick-cli storage [--drive Z]   # where the space goes on each drive (read-only)
+oneclick-cli leftovers       # model caches, orphaned environments, Windows leftovers (read-only)
+oneclick-cli dupes [--root PATH]... [--min-mb N]   # duplicate files (read-only)
+oneclick-cli downloads [--root PATH]...            # Downloads tidy-up list (read-only)
 oneclick-cli bench --json    # measurements used by the website (read-only scans + a ~20 s Focus test)
 oneclick-cli history         # changes made so far
 ```
@@ -203,6 +216,16 @@ oneclick-cli history         # changes made so far
 - **Process safety.** It never ends itself, and never ends a recycled PID: every kill checks the process start time first.
 - **Undo journal.** Every change is recorded in `%LOCALAPPDATA%\OneClickOptimizer\journal.json`. Settings changes can be undone; closed apps simply start again, and deleted junk is gone.
 - **Admin only when needed.** Admin changes run in a short-lived elevated copy of the exe. The plan is passed on its command line, so there is no temp file to tamper with.
+- **Disk space never offers:**
+  - whole drives, Windows, Program Files, ProgramData, `$Recycle.Bin` and System Volume Information;
+  - the app's own data folder;
+  - your known folders themselves (Documents, Pictures, Downloads...), though files inside them can be listed;
+  - installed apps' folders (from the Uninstall entries);
+  - anything a Start menu, desktop or taskbar shortcut, a startup entry, a service or PATH points to;
+  - key, certificate and password files (`.env`, `.pem`, `.pfx`, `.kdbx`, `id_rsa`...);
+  - other users' folders;
+  - folders listed in `protected_folders` in `settings.json`.
+- **Checked again right before removing.** A file must still have the size and date it had in the scan. A duplicate must still match the copy that stays, byte for byte. An unzipped zip must still match its folder, and an empty folder must still be empty. Anything else is skipped and named in the result. Links are never followed.
 
 ## Publishing a release
 
@@ -234,6 +257,7 @@ The tests never touch your real files or settings:
 - The junk cleaner is tested on throwaway folders, including a junction that must not be followed.
 - Kill tests use a throwaway `ping` process.
 - Startup tests flip a made-up startup entry name and then undo it.
+- Disk space tests build throwaway folders under `target\test-fixtures` and `target\tmp`, and move files to a throwaway quarantine folder and back.
 
 Test switches:
 - `OCO_DRY_RUN=1` makes Optimise simulate everything and change nothing.
@@ -247,6 +271,7 @@ Test switches:
 - With `OCO_DRY_RUN=1`, Focus mode only works out what it would slow down and changes nothing, and Autopilot reports what it would clean.
 - `OCO_DEV_ROOTS=<folder>;<folder>` makes Developer junk search only those folders (and skip the shared caches).
 - `OCO_IDLE_SECS` fakes how long the PC has been idle, for Autopilot tests.
+- `OCO_STORAGE_DRIVES=C:\;Z:\` limits the disk map to those drives, `OCO_DOWNLOADS_ROOTS=<folder>;<folder>` points the Downloads tab at test folders, and `OCO_QUARANTINE_DIR=<folder>` moves quarantined items there instead of each drive's quarantine folder.
 
 The release workflow runs all tests before it builds a release, so a version that fails them is never published.
 
@@ -263,6 +288,7 @@ src/
   elevate.rs    UAC helper (`OneClickOptimizer.exe apply-plan <hex>`)
   sys/          Windows access: processes, ports, services, startup, memory, SMBIOS RAM info
   ui.rs         the window
+  ui/disk.rs    the Disk space page: tabs, lists, clean-up, rolling number, placeholder rows
   agent.rs      tray watch + quick panel
   paint.rs      shared drawing (palette, fonts, GDI+ shapes, hover buttons)
   icon.rs       app and tray icons
@@ -272,6 +298,8 @@ src/
   license.rs    Pro license: Polar (and Dodo / Lemon Squeezy) license API, DPAPI storage
   settings.rs   small settings file (skipped version, free runs used, Autopilot schedule)
   devclean.rs   developer junk: find, measure and safely delete
+  storage/      Disk space: safety.rs (what is never offered), remove.rs (Recycle Bin, quarantine, re-checks),
+                map.rs, leftovers.rs, dupes.rs, downloads.rs, plus fsx.rs (fast folder walk), hash.rs (SHA-256), zip.rs
   autopilot.rs  scheduled clean-up: when it is due, what it cleans
   focus.rs      Focus mode: efficiency mode for background programs, power mode, restore
   popup.rs      the app's notifications and the update window

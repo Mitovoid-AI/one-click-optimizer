@@ -3,6 +3,18 @@
 The release workflow copies the section for each version into the GitHub
 release notes, and the app shows it under "What's new" in the update prompt.
 
+## v0.6.0
+- Disk space: a new page with four tabs. Nothing is removed until you press the button, and each item is checked again right before it goes
+- Map: where the space on each drive goes, three folder levels deep, the biggest files, space by file type and how much hasn't changed in a year. Read-only; Show in Explorer opens any row
+- Leftovers: AI model downloads (Hugging Face, Whisper, PyTorch), conda environments left behind after conda was uninstalled, extensions of editors you uninstalled, old driver installer folders, a finished Windows reset's leftovers and broken `.git` folders
+- Duplicates: files of 1 MB or more with the same content (SHA-256) in your user folder and other drives. One copy always stays; copies in code, data and video-editing project folders are never ticked
+- Downloads: old installers (the newest of each app stays), installers already unzipped, files downloaded twice and empty folders
+- Removed items go to the Recycle Bin by default. Or choose a quarantine folder on the same drive (undo from History for 30 days) or delete for good. Items too big for a drive's Recycle Bin go to the quarantine folder instead
+- Never touched: Windows, Program Files, installed apps' folders, anything a shortcut, a startup entry, a service or PATH points to, key and password files, other users' folders, and any folder you add to `protected_folders` in settings.json
+- Seeing everything is free; cleaning Leftovers, Duplicates and Downloads is Pro, like Developer junk
+- Developer junk: Python environments without a requirements file are no longer ticked, and their package list is saved to `requirements-frozen.txt` before deleting. Conda environments inside projects (`.conda`), the Gradle wrapper downloads, the npx cache and pnpm stores on other drives are found too
+- Command line: `oneclick-cli storage`, `leftovers`, `dupes` and `downloads` (all read-only, `--json` for machine-readable output)
+
 ## v0.5.0
 - Pro is on sale: $10 lifetime until 31 January 2027, then $20 lifetime. Pay once, no subscription, and use it on up to 3 PCs
 - What stays free: scanning, the health score, every detail page, fixes one by one and undo. One-click Optimise is free 3 times; cleaning developer junk, Autopilot and Focus mode are Pro

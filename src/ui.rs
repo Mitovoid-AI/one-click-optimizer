@@ -36,6 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HICON, IDC_ARROW, MSG, WNDCLASSEXW,
 };
 
+mod disk;
+
 // ---------------------------------------------------------------- constants
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
@@ -78,6 +80,8 @@ const WM_APP_LICENSE: u32 = WM_APP + 8;
 const WM_APP_DEV: u32 = WM_APP + 9;
 const WM_APP_FOCUS: u32 = WM_APP + 10;
 const WM_APP_AUTOPILOT: u32 = WM_APP + 11;
+/// A Disk space scan finished (wparam = tab).
+const WM_APP_STORAGE: u32 = WM_APP + 12;
 
 /// Result of a license activation/deactivation worker.
 static LICENSE_RESULT: Mutex<Option<Result<String, String>>> = Mutex::new(None);
@@ -88,6 +92,7 @@ static PENDING_UPDATE: Mutex<Option<crate::update::Release>> = Mutex::new(None);
 const LVM_FIRST: u32 = 0x1000;
 const LVM_SETIMAGELIST: u32 = LVM_FIRST + 3;
 const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
+const LVM_DELETEITEM: u32 = LVM_FIRST + 8;
 const LVM_DELETEALLITEMS: u32 = LVM_FIRST + 9;
 const LVM_ENSUREVISIBLE: u32 = LVM_FIRST + 19;
 const LVM_DELETECOLUMN: u32 = LVM_FIRST + 28;
@@ -97,8 +102,10 @@ const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
 const LVM_GETITEMSTATE: u32 = LVM_FIRST + 44;
 const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
 const LVM_INSERTITEMW: u32 = LVM_FIRST + 77;
+const LVM_SETCOLUMNW: u32 = LVM_FIRST + 96;
 const LVM_INSERTCOLUMNW: u32 = LVM_FIRST + 97;
 const LVM_SETITEMTEXTW: u32 = LVM_FIRST + 116;
+const LVCF_FMT: u32 = 1;
 const LVCF_WIDTH: u32 = 2;
 const LVCF_TEXT: u32 = 4;
 const LVCF_SUBITEM: u32 = 8;
@@ -127,7 +134,7 @@ const SW_RESTORE: i32 = 9;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const CW_USEDEFAULT: i32 = i32::MIN;
 
-const ID_NAV0: u16 = 300; // 300..=308
+const ID_NAV0: u16 = 300; // 300..=309
 const ID_RESCAN: u16 = 200;
 const ID_SELECT: u16 = 201;
 const ID_PRIMARY: u16 = 204;
@@ -149,11 +156,22 @@ const ID_FOCUS: u16 = 254;
 const ID_AP_SERVERS: u16 = 255;
 const ID_AP_KEEP_CLEAR: u16 = 256;
 const ID_KEEP: u16 = 257;
+const ID_ST_TAB0: u16 = 260; // 260..=263
+const ID_ST_MODE: u16 = 264;
+const ID_ST_EXPORT: u16 = 265;
 const TIMER_WATCH: usize = 2;
 const TIMER_SPIN: usize = 3;
 const TIMER_LIVE: usize = 4;
 /// Animates activation and the confetti that follows it.
 const TIMER_FX: usize = 5;
+/// Disk space: live progress note and the placeholder shimmer.
+const TIMER_STORAGE: usize = 6;
+/// Disk space: rows coming in one after another.
+const TIMER_ROWS: usize = 7;
+/// Disk space: removed rows folding away.
+const TIMER_FOLD: usize = 8;
+/// Disk space: the "cleared" number rolling up.
+const TIMER_ROLL: usize = 9;
 /// Activation takes at least this long: the check reads as a real step and
 /// the result never flashes past.
 const ACTIVATE_MIN_MS: u64 = 2400;
@@ -257,6 +275,7 @@ enum View {
     Home,
     Junk,
     Dev,
+    Storage,
     Apps,
     Startup,
     Services,
@@ -281,7 +300,7 @@ struct Page {
     desc: &'static str,
 }
 
-const NAV_N: usize = 9;
+const NAV_N: usize = 10;
 
 const PAGES: [Page; NAV_N] = [
     Page { view: View::Home, glyph: '\u{E80F}', nav: "Home", desc: "" },
@@ -296,6 +315,12 @@ const PAGES: [Page; NAV_N] = [
         glyph: '\u{E943}',
         nav: "Developer junk",
         desc: "Dependency and build folders your tools make again when needed. Ticked: projects nobody changed for 30+ days.",
+    },
+    Page {
+        view: View::Storage,
+        glyph: '\u{EDA2}',
+        nav: "Disk space",
+        desc: "Where your space goes, and what can go. Nothing is removed until you press the button; each item is checked again first.",
     },
     Page {
         view: View::Apps,
@@ -353,6 +378,10 @@ enum Row {
     Service(usize),
     Entry(u64),
     Dev(usize),
+    /// An item of the shown Disk space list.
+    Store(usize),
+    /// A folder or file on the storage map.
+    MapRow(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,6 +408,7 @@ struct Data {
     focus: Option<focus::State>,
     focus_busy: bool,
     autopilot_busy: bool,
+    disk: disk::DiskData,
 }
 
 static DATA: Mutex<Option<Data>> = Mutex::new(None);
@@ -416,6 +446,9 @@ struct Ui {
     ap_servers: HWND,
     ap_keep_clear: HWND,
     keep: HWND,
+    st_tabs: [HWND; 4],
+    st_mode: HWND,
+    st_export: HWND,
     dpi: i32,
     f: Fonts,
     logo: HICON,
@@ -426,6 +459,8 @@ struct RowInfo {
     detail: String,
     default_checked: bool,
     tone: Option<Rgb>,
+    /// One cell drawn bold in its own colour: (column, colour).
+    cell: Option<(i32, Rgb)>,
 }
 
 thread_local! {
@@ -615,6 +650,12 @@ unsafe fn create_controls(hwnd: HWND) {
     let ap_servers = btn(ID_AP_SERVERS);
     let ap_keep_clear = btn(ID_AP_KEEP_CLEAR);
     let keep = btn(ID_KEEP);
+    let mut st_tabs = [null_mut(); 4];
+    for (i, t) in st_tabs.iter_mut().enumerate() {
+        *t = btn(ID_ST_TAB0 + i as u16);
+    }
+    let st_mode = btn(ID_ST_MODE);
+    let st_export = btn(ID_ST_EXPORT);
     // License key box (ES_AUTOHSCROLL), with a grey hint while empty.
     let key = child(hwnd, "EDIT", 0x80 | WS_TABSTOP, ID_KEY);
     send(key, WM_SETFONT, f.bold as usize, 1);
@@ -659,6 +700,9 @@ unsafe fn create_controls(hwnd: HWND) {
             ap_servers,
             ap_keep_clear,
             keep,
+            st_tabs,
+            st_mode,
+            st_export,
             dpi,
             f,
             logo: icon::app_icon(sc(dpi, 32)),
@@ -688,6 +732,8 @@ struct Geom {
     card: RECT,
     note: RECT,
     bottom: RECT,
+    // Disk space: the tab strip
+    tabs: RECT,
 }
 
 fn geom(ui: &Ui) -> Geom {
@@ -714,6 +760,7 @@ fn geom(ui: &Ui) -> Geom {
         card: z,
         note: z,
         bottom: z,
+        tabs: z,
     };
     match (view(), home()) {
         (View::Home, Home::Results) => {
@@ -741,7 +788,11 @@ fn geom(ui: &Ui) -> Geom {
                 // No button row: the note sits at the very bottom.
                 g.note = rect(x, h - pad - s(ui, 44), right, h - pad);
             }
-            let top = g.desc.bottom + s(ui, 18);
+            let mut top = g.desc.bottom + s(ui, 18);
+            if v == View::Storage {
+                g.tabs = rect(x, top - s(ui, 4), right.min(x + s(ui, 760)), top + s(ui, 38));
+                top = g.tabs.bottom + s(ui, 14);
+            }
             g.card = rect(x, top, right, (g.note.top - s(ui, 6)).max(top + s(ui, 80)));
         }
     }
@@ -760,10 +811,10 @@ unsafe fn layout(ui: &Ui) {
     let mut rc = rect(0, 0, 0, 0);
     GetClientRect(ui.hwnd, &mut rc);
     for (i, n) in ui.nav.iter().enumerate() {
-        let top = s(ui, 100) + i as i32 * s(ui, 50);
+        let top = s(ui, 96) + i as i32 * s(ui, 46);
         // The Pro page only exists once Pro is on sale.
         let shown = PAGES[i].view != View::Pro || crate::license::launched();
-        place(*n, rect(s(ui, 12), top, g.sidebar - s(ui, 12), top + s(ui, 44)), shown);
+        place(*n, rect(s(ui, 12), top, g.sidebar - s(ui, 12), top + s(ui, 42)), shown);
     }
     place(ui.watch, rect(s(ui, 12), rc.bottom - s(ui, 100), g.sidebar - s(ui, 12), rc.bottom - s(ui, 20)), true);
 
@@ -824,10 +875,22 @@ unsafe fn layout(ui: &Ui) {
     place(ui.again, rect(cx - bw - s(ui, 6), by, cx - s(ui, 6), by + s(ui, 48)), v == View::Home && hs == Home::Done);
     place(ui.changes, rect(cx + s(ui, 6), by, cx + bw + s(ui, 6), by + s(ui, 48)), v == View::Home && hs == Home::Done);
 
+    // Disk space: tabs, where removed items go, export.
+    let storage = v == View::Storage;
+    let pad = s(ui, 3);
+    let tw = (g.tabs.right - g.tabs.left - 2 * pad) / 4;
+    for (i, t) in ui.st_tabs.iter().enumerate() {
+        let l = g.tabs.left + pad + i as i32 * tw;
+        place(*t, rect(l, g.tabs.top + pad, l + tw, g.tabs.bottom - pad), storage);
+    }
+    let lists = storage && disk::tab() != disk::Tab::Map;
+    place(ui.st_mode, rect(g.bottom.left + s(ui, 140), g.bottom.top, g.bottom.right - s(ui, 300), g.bottom.bottom), lists);
+    place(ui.st_export, disk::export_rect(ui, &g), storage);
+
     // Lists.
-    let list_visible = results || page;
+    let list_visible = (results || page) && !(storage && disk::showing_skeleton());
     place(ui.list, rect(g.card.left + 1, g.card.top + 1, g.card.right - 1, g.card.bottom - 1), list_visible);
-    place(ui.select, rect(g.bottom.left, g.bottom.top, g.bottom.left + s(ui, 130), g.bottom.bottom), matches!(v, View::Junk | View::Dev));
+    place(ui.select, rect(g.bottom.left, g.bottom.top, g.bottom.left + s(ui, 130), g.bottom.bottom), matches!(v, View::Junk | View::Dev) || lists);
     let pw = s(ui, 290);
     place(ui.primary, rect(g.bottom.right - pw, g.bottom.top, g.bottom.right, g.bottom.bottom), page);
 }
@@ -865,9 +928,16 @@ unsafe fn paint(ui: &Ui, hdc: HDC, w: i32, h: i32) {
         };
         text(hdc, &note, g.note, if tone == Tone::Muted { ui.f.body } else { ui.f.bold }, color, DT_WORDBREAK | DT_END_ELLIPSIS);
     } else if view() != View::Home || home() == Home::Results {
-        let gfx = Gfx::new(hdc);
-        gfx.fill_round(&rect(g.card.left - 1, g.card.top - 1, g.card.right + 1, g.card.bottom + 1), s(ui, 10) as f32, CARD, Some(BORDER));
-        drop(gfx);
+        if view() == View::Storage {
+            disk::card_frame(ui, hdc, &g);
+            if disk::showing_skeleton() {
+                disk::skeleton(ui, hdc, &g);
+            }
+        } else {
+            let gfx = Gfx::new(hdc);
+            gfx.fill_round(&rect(g.card.left - 1, g.card.top - 1, g.card.right + 1, g.card.bottom + 1), s(ui, 10) as f32, CARD, Some(BORDER));
+            drop(gfx);
+        }
         let (note, tone) = NOTE.with(|n| n.borrow().clone());
         let color = match tone {
             Tone::Muted => MUTED,
@@ -877,7 +947,7 @@ unsafe fn paint(ui: &Ui, hdc: HDC, w: i32, h: i32) {
         text(hdc, &note, g.note, if tone == Tone::Muted { ui.f.body } else { ui.f.bold }, color, DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
-    if view() == View::Pro {
+    if matches!(view(), View::Pro | View::Storage) {
         CONFETTI.with(|c| {
             if let Some(b) = c.borrow().as_ref() {
                 b.draw(&Gfx::new(hdc));
@@ -1018,6 +1088,10 @@ unsafe fn paint_page(ui: &Ui, hdc: HDC, g: &Geom, v: View) {
     let p = page(v);
     text(hdc, p.nav, g.title, ui.f.title, INK, DT_SINGLELINE | DT_VCENTER);
     text(hdc, p.desc, g.desc, ui.f.body, MUTED, DT_SINGLELINE | DT_END_ELLIPSIS);
+    if v == View::Storage {
+        disk::paint(ui, hdc, g);
+        return;
+    }
     if let Some(m) = with_data(|d| d.scan.as_ref().map(|r| r.snap.mem.clone())) {
         let (ratio, level) = analyze::pressure(&m);
         let pill = rect(g.right - s(ui, 118) - s(ui, 14) - s(ui, 180), g.title.top + s(ui, 2), g.right - s(ui, 118) - s(ui, 14), g.title.top + s(ui, 38));
@@ -1091,6 +1165,10 @@ unsafe fn draw_button(ui: &Ui, d: &DrawItem) {
         text(hdc, p.nav, rect(rc.left + s(ui, 48), rc.top, rc.right - s(ui, 8), rc.bottom), if active { ui.f.bold } else { ui.f.body }, fg, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         return;
     }
+    if (ID_ST_TAB0..ID_ST_TAB0 + 4).contains(&id) {
+        disk::draw_tab(ui, d, disk::TABS[(id - ID_ST_TAB0) as usize]);
+        return;
+    }
     if (ID_CARD0..ID_CARD0 + 4).contains(&id) {
         let (glyph, value, caption) = card_info((id - ID_CARD0) as usize);
         fill(hdc, &rc, BG);
@@ -1149,7 +1227,9 @@ unsafe fn draw_button(ui: &Ui, d: &DrawItem) {
         },
         ID_DEACTIVATE => draw_secondary(d, CARD, "Move Pro to another PC", &ui.f, ui.dpi),
         ID_CHANGES => draw_secondary(d, BG, "See what changed", &ui.f, ui.dpi),
-        ID_RESCAN => draw_secondary(d, BG, "Rescan", &ui.f, ui.dpi),
+        ID_RESCAN => draw_secondary(d, BG, if v == View::Storage { disk::rescan_label() } else { "Rescan" }, &ui.f, ui.dpi),
+        ID_ST_MODE => disk::draw_mode(ui, d),
+        ID_ST_EXPORT => draw_link(d, BG, "Export list", &ui.f, DT_RIGHT),
         ID_AP_SWITCH => {
             fill(hdc, &rc, CARD);
             let on = autopilot::load().enabled;
@@ -1250,7 +1330,8 @@ unsafe fn fit_columns(ui: &Ui) {
     GetClientRect(ui.list, &mut rc);
     // Always leave room for the vertical scrollbar: it can appear after we measure.
     let avail = rc.right - GetSystemMetrics(2 /* SM_CXVSCROLL */) - 2;
-    for (i, w) in fit_widths(&preferred, avail).into_iter().enumerate() {
+    let widths = if view() == View::Storage { disk::fit_widths(&preferred, avail) } else { fit_widths(&preferred, avail) };
+    for (i, w) in widths.into_iter().enumerate() {
         if send(ui.list, LVM_GETCOLUMNWIDTH, i, 0) != w as isize {
             send(ui.list, LVM_SETCOLUMNWIDTH, i, w as isize);
         }
@@ -1277,6 +1358,13 @@ unsafe fn lv_reset(lv: HWND, cols: &[(&str, i32)], dpi: i32) {
         };
         send(lv, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
     }
+}
+
+unsafe fn lv_align_right(lv: HWND, col: usize) {
+    let mut c: LvColumn = std::mem::zeroed();
+    c.mask = LVCF_FMT;
+    c.fmt = 1; // LVCFMT_RIGHT
+    send(lv, LVM_SETCOLUMNW, col, &c as *const _ as isize);
 }
 
 unsafe fn lv_add(lv: HWND, index: i32, cells: &[String], checked: bool, checkable: bool) {
@@ -1331,10 +1419,11 @@ struct MRow {
     detail: String,
     checkable: bool,
     tone: Option<Rgb>,
+    cell: Option<(i32, Rgb)>,
 }
 
 fn mrow(row: Row, cells: Vec<String>, checked: bool, detail: String) -> MRow {
-    MRow { row, cells, checked, detail, checkable: true, tone: None }
+    MRow { row, cells, checked, detail, checkable: true, tone: None, cell: None }
 }
 
 struct Model {
@@ -1381,7 +1470,12 @@ fn dev_model(items: &[devclean::DevItem]) -> Model {
             .enumerate()
             .map(|(i, it)| {
                 let name = if it.project.is_empty() { it.label.clone() } else { format!("{} \u{203A} {}", it.project, it.label) };
-                mrow(Row::Dev(i), vec![name, fmt_bytes(it.bytes), ago(it.idle_days), it.kind.why().to_string()], it.default_on(), format!("{} \u{2014} {}", it.path.display(), it.kind.why()))
+                let why = if it.no_recipe {
+                    format!("{} No requirements file next to it, so it isn't ticked; its package list is saved to requirements-frozen.txt before it's deleted.", it.kind.why())
+                } else {
+                    it.kind.why().to_string()
+                };
+                mrow(Row::Dev(i), vec![name, fmt_bytes(it.bytes), ago(it.idle_days), why.clone()], it.default_on(), format!("{} \u{2014} {why}", it.path.display()))
             })
             .collect(),
     }
@@ -1395,7 +1489,7 @@ fn build_model(v: View, d: &Data) -> Model {
     let Some(scan) = &d.scan else { return empty };
     let snap = &scan.snap;
     match v {
-        View::Pro | View::Autopilot | View::Dev => empty,
+        View::Pro | View::Autopilot | View::Dev | View::Storage => empty,
         View::Home => {
             let mut rows: Vec<MRow> = scan
                 .recs
@@ -1469,6 +1563,7 @@ fn build_model(v: View, d: &Data) -> Model {
                         },
                         checkable: !g.protected && !g.targets.is_empty(),
                         tone: None,
+                        cell: None,
                     }
                 })
                 .collect(),
@@ -1531,6 +1626,7 @@ fn build_model(v: View, d: &Data) -> Model {
                         detail: format!("{} ({}). {}", sv.display, sv.name, if note.is_empty() { sv.path.clone() } else { note }),
                         checkable: !protected && !(sv.start_type == SERVICE_DEMAND_START && !sv.running),
                         tone: None,
+                        cell: None,
                     }
                 })
                 .collect(),
@@ -1560,6 +1656,7 @@ fn build_model(v: View, d: &Data) -> Model {
                         detail: format!("{} \u{2014} {}", e.action.describe(), e.message),
                         checkable: status == "Can undo",
                         tone: None,
+                        cell: None,
                     }
                 })
                 .collect(),
@@ -1615,25 +1712,54 @@ unsafe fn render_list(ui: &Ui) {
     if v == View::Dev && with_data(|d| d.dev.is_none() && !d.dev_busy) {
         start_dev_scan(ui);
     }
-    let (model, scanned) = with_data(|d| (build_model(v, d), if v == View::Dev { d.dev.is_some() } else { d.scan.is_some() }));
+    disk::stop_stagger();
+    KillTimer(ui.hwnd, TIMER_ROWS);
+    let (model, scanned) = with_data(|d| {
+        if v == View::Storage {
+            (disk::model(d), true)
+        } else {
+            (build_model(v, d), if v == View::Dev { d.dev.is_some() } else { d.scan.is_some() })
+        }
+    });
     send(ui.list, WM_SETREDRAW, 0, 0);
     ROWS.with(|r| r.borrow_mut().clear());
     lv_reset(ui.list, &model.cols, ui.dpi);
     let stored: Vec<RowInfo> = model
         .rows
         .iter()
-        .map(|r| RowInfo { row: r.row, detail: r.detail.clone(), default_checked: r.checked, tone: r.tone })
+        .map(|r| RowInfo { row: r.row, detail: r.detail.clone(), default_checked: r.checked, tone: r.tone, cell: r.cell })
         .collect();
     ROWS.with(|r| *r.borrow_mut() = stored);
     COLSTYLE.with(|c| c.set(model.style));
+    // Storage lists come in row by row right after a scan (the first rows at once if motion is off).
+    let stagger = v == View::Storage && disk::take_stagger() && animations_on();
+    let mut queue = Vec::new();
     for (i, r) in model.rows.iter().enumerate() {
-        lv_add(ui.list, i as i32, &r.cells, r.checked, r.checkable);
+        if stagger && i >= 1 {
+            queue.push((r.cells.clone(), r.checked, r.checkable));
+        } else {
+            lv_add(ui.list, i as i32, &r.cells, r.checked, r.checkable);
+        }
+    }
+    if v == View::Storage {
+        // Sizes (and file counts on the map) line up on the right.
+        lv_align_right(ui.list, 1);
+        if disk::tab() == disk::Tab::Map {
+            lv_align_right(ui.list, 2);
+        }
     }
     WIDTHS.with(|w| *w.borrow_mut() = model.cols.iter().map(|(_, width)| *width).collect());
     fit_columns(ui);
     send(ui.list, WM_SETREDRAW, 1, 0);
     InvalidateRect(ui.list, null(), 1);
-    set_note(default_note(v, model.rows.is_empty(), scanned), Tone::Muted);
+    if v == View::Storage {
+        set_note(&disk::note(model.rows.is_empty()), Tone::Muted);
+    } else {
+        set_note(default_note(v, model.rows.is_empty(), scanned), Tone::Muted);
+    }
+    if !queue.is_empty() {
+        disk::start_stagger(ui, queue, 1);
+    }
     update_checks(ui);
 }
 
@@ -1644,6 +1770,10 @@ unsafe fn update_checks(ui: &Ui) {
     let checked = lv_checked(ui.list);
     let total = send(ui.list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
     let n = checked.len();
+    if v == View::Storage {
+        disk::update_buttons(ui, &checked, total);
+        return;
+    }
     let rows: Vec<Row> = ROWS.with(|r| r.borrow().iter().map(|ri| ri.row).collect());
     // (memory freed, disk freed) by the ticked rows.
     let (ram, disk, scanned) = with_data(|d| {
@@ -1787,7 +1917,7 @@ fn collect_ops(checked: &[usize]) -> (Vec<Op>, Vec<String>) {
         for &i in checked {
             let Some(row) = rows.get(i) else { continue };
             match *row {
-                Row::Dev(_) => {}
+                Row::Dev(_) | Row::Store(_) | Row::MapRow(_) => {}
                 Row::Fix(k) => ops.push(Op::Apply { action: scan.recs[k].action.clone() }),
                 Row::Junk(k) => ops.push(optimize::junk_op(&scan.junk[k])),
                 Row::Insight => {}
@@ -1953,6 +2083,10 @@ unsafe fn on_apply(ui: &Ui) {
     if BUSY.with(Cell::get) {
         return;
     }
+    if view() == View::Storage {
+        disk::apply(ui);
+        return;
+    }
     if view() == View::Dev && need_pro(ui, "Cleaning developer junk") {
         return;
     }
@@ -2007,6 +2141,9 @@ unsafe fn switch_view(ui: &Ui, v: View) {
     KEEP_PICK.with(|k| *k.borrow_mut() = None);
     for n in ui.nav {
         InvalidateRect(n, null(), 0);
+    }
+    if v == View::Storage {
+        disk::on_open(ui);
     }
     layout(ui);
     InvalidateRect(ui.hwnd, null(), 0);
@@ -2557,6 +2694,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_APP_STORAGE => {
+            if let Some(ui) = ui() {
+                disk::scanned(&ui, disk::TABS[wparam.min(3)]);
+            }
+            0
+        }
         WM_APP_FOCUS | WM_APP_AUTOPILOT => {
             if let Some(ui) = ui() {
                 if let Some((status, good)) = with_data(|d| d.status.take()) {
@@ -2631,6 +2774,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         start_scan(hwnd, false);
                     }
                     ID_RESCAN if view() == View::Dev => start_dev_scan(&ui),
+                    ID_RESCAN if view() == View::Storage => {
+                        if disk::busy(disk::tab()) {
+                            disk::stop();
+                        } else {
+                            disk::start_scan(&ui, disk::tab());
+                        }
+                    }
+                    ID_ST_MODE => disk::cycle_mode(&ui),
+                    ID_ST_EXPORT => disk::export(&ui),
+                    i if (ID_ST_TAB0..ID_ST_TAB0 + 4).contains(&i) => disk::switch_tab(&ui, disk::TABS[(i - ID_ST_TAB0) as usize]),
                     ID_RESCAN => start_scan(hwnd, view() != View::Home),
                     ID_OPTIMIZE => on_optimize(&ui),
                     ID_CHANGES => switch_view(&ui, View::History),
@@ -2741,6 +2894,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                 }
+                TIMER_STORAGE => {
+                    if let Some(ui) = ui() {
+                        disk::tick(&ui);
+                    }
+                }
+                TIMER_ROWS => {
+                    if let Some(ui) = ui() {
+                        disk::stagger_tick(&ui);
+                    }
+                }
+                TIMER_FOLD => {
+                    if let Some(ui) = ui() {
+                        disk::fold_tick(&ui);
+                    }
+                }
+                TIMER_ROLL => {
+                    if let Some(ui) = ui() {
+                        disk::roll_tick(&ui);
+                    }
+                }
                 TIMER_LIVE => {
                     if view() == View::Home && home() == Home::Welcome {
                         with_data(|d| d.live = Some(sys::mem::read_mem()));
@@ -2767,8 +2940,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     CDDS_ITEMPREPAINT => CDRF_NOTIFYSUBITEMDRAW,
                     CDDS_SUBITEMPREPAINT => {
                         let (accent, muted) = COLSTYLE.with(Cell::get);
-                        let tone = ROWS.with(|r| r.try_borrow().ok().and_then(|r| r.get(cd.nmcd.item_spec).and_then(|ri| ri.tone)));
+                        let (tone, cell) = ROWS.with(|r| r.try_borrow().ok().and_then(|r| r.get(cd.nmcd.item_spec).map(|ri| (ri.tone, ri.cell))).unwrap_or((None, None)));
                         let (font, color) = match tone {
+                            _ if cell.is_some_and(|(c, _)| c == cd.sub_item) => (ui.f.bold, cell.map_or(INK, |(_, c)| c)),
                             Some(t) if cd.sub_item == 0 => (ui.f.bold, t),
                             _ if cd.sub_item == accent => (ui.f.bold, ACCENT_DOWN),
                             _ if cd.sub_item == muted => (ui.f.body, MUTED),
@@ -2791,6 +2965,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let picked = ROWS.with(|r| r.try_borrow().ok().and_then(|r| r.get(nm.item as usize).map(|ri| (ri.detail.clone(), ri.row))));
                         if let Some((t, row)) = picked {
                             set_note(&t, Tone::Muted);
+                            if view() == View::Storage {
+                                disk::select_map_row(matches!(row, Row::MapRow(_)).then_some(nm.item as usize));
+                                update_checks(&ui);
+                            }
                             let label = match row {
                                 Row::Entry(id) => with_data(|d| {
                                     d.journal.iter().find(|e| e.id == id).and_then(|e| match &e.action {
@@ -2849,6 +3027,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             BUSY.with(|b| b.set(false));
             match ui() {
                 Some(ui) if view() == View::Dev => start_dev_scan(&ui),
+                Some(ui) if view() == View::Storage => disk::applied(&ui),
                 _ => start_scan(hwnd, true),
             }
             0
